@@ -264,7 +264,7 @@ class ClipboardPopup(QWidget):
         self.search.setPlaceholderText("Search...")
         self.search.setFrame(False)
         self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(self.reload)
+        self.search.textChanged.connect(self._on_search_changed)
         self.search.installEventFilter(self)
         search_row.addWidget(self.search, 1)
         settings_btn = QPushButton("⚙")
@@ -652,11 +652,15 @@ class ClipboardPopup(QWidget):
         else:
             self.show_popup()
 
-    def reload(self, limit: int | None = None) -> None:
+    def _on_search_changed(self, _text: str = "") -> None:
+        self.reload()
+
+    def reload(self, *, limit: int | None = None) -> None:
         query = self.search.text()
+        effective_limit = None if query.strip() else limit
         items = [
             item
-            for item in self._store.list_items(query, limit=limit)
+            for item in self._store.list_items(query, limit=effective_limit)
             if item.kind == "image" or not is_image_url(item.text_content or "")
         ]
         current_id = self._current_id()
