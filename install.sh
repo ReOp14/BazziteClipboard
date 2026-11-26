@@ -12,6 +12,7 @@ AUTOSTART_DESKTOP="${AUTOSTART_DIR}/${APP_NAME}.desktop"
 APP_DESKTOP="${APPLICATIONS_DIR}/${APP_NAME}.desktop"
 TOGGLE_DESKTOP="${APPLICATIONS_DIR}/${APP_NAME}-toggle.desktop"
 PYTHON="/usr/bin/python3"
+VENDOR_DIR="${REPO_DIR}/vendor"
 
 usage() {
     cat <<EOF
@@ -36,6 +37,23 @@ need_cmd() {
     }
 }
 
+# Bazzite stopped shipping python3-pyside6 in late 2026, so bundle our own
+# copy instead of relying on the OS image. The wheels are abi3, so they keep
+# working across Python minor-version upgrades.
+install_pyside() {
+    if PYTHONPATH="${VENDOR_DIR}" ${PYTHON} -c '
+import sys, PySide6.QtWidgets, PySide6.QtDBus
+sys.exit(not PySide6.__file__.startswith(sys.argv[1]))' "${VENDOR_DIR}" >/dev/null 2>&1; then
+        return
+    fi
+    echo "Installing PySide6 to ${VENDOR_DIR} (about 90 MB download)..."
+    rm -rf "${VENDOR_DIR}.new"
+    ${PYTHON} -m pip install --quiet --disable-pip-version-check --no-warn-script-location \
+        --target "${VENDOR_DIR}.new" PySide6-Essentials
+    rm -rf "${VENDOR_DIR}"
+    mv "${VENDOR_DIR}.new" "${VENDOR_DIR}"
+}
+
 write_launcher() {
     mkdir -p "${BIN_DIR}"
     cat > "${BIN_PATH}" <<EOF
@@ -44,7 +62,7 @@ write_launcher() {
 if [[ "\${1:-}" == "--toggle" ]] && command -v busctl >/dev/null 2>&1; then
     busctl --user call org.bazzite.Clipboard /org/bazzite/Clipboard org.bazzite.Clipboard Toggle >/dev/null 2>&1 && exit 0
 fi
-export PYTHONPATH="${REPO_DIR}/src\${PYTHONPATH:+:\$PYTHONPATH}"
+export PYTHONPATH="${REPO_DIR}/src:${VENDOR_DIR}\${PYTHONPATH:+:\$PYTHONPATH}"
 exec ${PYTHON} -m bazzite_clipboard "\$@"
 EOF
     chmod +x "${BIN_PATH}"
@@ -139,6 +157,7 @@ uninstall() {
     fi
     pkill -f "python3 -m bazzite_clipboard" >/dev/null 2>&1 || true
     rm -f "${BIN_PATH}" "${AUTOSTART_DESKTOP}" "${APP_DESKTOP}" "${TOGGLE_DESKTOP}"
+    rm -rf "${VENDOR_DIR}"
     if command -v kwriteconfig6 >/dev/null 2>&1; then
         kwriteconfig6 --file kglobalshortcutsrc \
             --group "${APP_NAME}-toggle.desktop" --key "_launch" --delete >/dev/null 2>&1 || true
@@ -164,6 +183,11 @@ main() {
             need_cmd "${PYTHON}"
             need_cmd wl-paste
             need_cmd wl-copy
+            ${PYTHON} -m pip --version >/dev/null 2>&1 || {
+                echo "Missing required module: pip (python3-pip)" >&2
+                exit 1
+            }
+            install_pyside
             write_launcher
             write_desktops
             register_shortcut

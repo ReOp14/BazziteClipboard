@@ -13,7 +13,8 @@ chmod +x install.sh
 
 That sets up:
 
-- `~/.local/bin/bazzite-clipboard` (uses system Python, PySide6, Pillow, and `wl-clipboard`)
+- `~/.local/bin/bazzite-clipboard` (uses system Python, Pillow, and `wl-clipboard`)
+- a private copy of PySide6 in `vendor/`, downloaded from PyPI (about 90 MB), because Bazzite no longer ships `python3-pyside6`
 - autostart on login
 - **Ctrl+`** to open the popup at the pointer
 - the background daemon
