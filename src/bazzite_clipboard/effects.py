@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+from functools import cache
 
 from PySide6.QtGui import QRegion
 from PySide6.QtWidgets import QWidget
@@ -13,6 +14,44 @@ _EFFECT_BLUR_BEHIND = 4
 _EFFECT_BACKGROUND_CONTRAST = 5
 
 
+@cache
+def _kwindoweffects():
+    """Resolve the KWindowEffects entry points once; returns None if unavailable."""
+    try:
+        from shiboken6 import Shiboken  # noqa: F401
+    except Exception:
+        log.debug("shiboken6 is unavailable; skipping KWin blur")
+        return None
+
+    try:
+        lib = ctypes.CDLL("libKF6WindowSystem.so.6")
+    except OSError:
+        log.debug("libKF6WindowSystem is unavailable; skipping KWin blur")
+        return None
+
+    try:
+        available = lib._ZN14KWindowEffects17isEffectAvailableENS_6EffectE
+        available.argtypes = [ctypes.c_int]
+        available.restype = ctypes.c_bool
+        blur = lib._ZN14KWindowEffects16enableBlurBehindEP7QWindowbRK7QRegion
+        blur.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_void_p]
+        blur.restype = None
+        contrast = lib._ZN14KWindowEffects24enableBackgroundContrastEP7QWindowbdddRK7QRegion
+        contrast.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_bool,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_void_p,
+        ]
+        contrast.restype = None
+    except Exception:
+        log.debug("Could not resolve KWindowEffects symbols", exc_info=True)
+        return None
+    return available, blur, contrast
+
+
 def enable_plasma_backdrop(widget: QWidget) -> None:
     """Ask KWin to blur and contrast the wallpaper behind a translucent window."""
     handle = widget.windowHandle()
@@ -21,17 +60,10 @@ def enable_plasma_backdrop(widget: QWidget) -> None:
         handle = widget.windowHandle()
     if handle is None:
         return
-    try:
-        from shiboken6 import Shiboken
-    except Exception:
-        log.debug("shiboken6 is unavailable; skipping KWin blur")
+    funcs = _kwindoweffects()
+    if funcs is None:
         return
-
-    try:
-        lib = ctypes.CDLL("libKF6WindowSystem.so.6")
-    except OSError:
-        log.debug("libKF6WindowSystem is unavailable; skipping KWin blur")
-        return
+    available, blur, contrast = funcs
 
     window_ptr = _cpp_ptr(handle)
     region = QRegion()
@@ -40,25 +72,9 @@ def enable_plasma_backdrop(widget: QWidget) -> None:
         return
 
     try:
-        available = lib._ZN14KWindowEffects17isEffectAvailableENS_6EffectE
-        available.argtypes = [ctypes.c_int]
-        available.restype = ctypes.c_bool
         if available(_EFFECT_BLUR_BEHIND):
-            blur = lib._ZN14KWindowEffects16enableBlurBehindEP7QWindowbRK7QRegion
-            blur.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_void_p]
-            blur.restype = None
             blur(window_ptr, True, region_ptr)
         if available(_EFFECT_BACKGROUND_CONTRAST):
-            contrast = lib._ZN14KWindowEffects24enableBackgroundContrastEP7QWindowbdddRK7QRegion
-            contrast.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_bool,
-                ctypes.c_double,
-                ctypes.c_double,
-                ctypes.c_double,
-                ctypes.c_void_p,
-            ]
-            contrast.restype = None
             contrast(window_ptr, True, 1.0, 1.0, 1.4, region_ptr)
     except Exception:
         log.debug("Could not enable KWin backdrop effects", exc_info=True)

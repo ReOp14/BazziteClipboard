@@ -2,15 +2,18 @@ from __future__ import annotations
 
 from PySide6.QtCore import (
     QAbstractAnimation,
+    QBuffer,
+    QByteArray,
     QEasingCurve,
     QEvent,
+    QIODevice,
     QPropertyAnimation,
     QSize,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QKeyEvent, QPixmap, QShowEvent, QWheelEvent
+from PySide6.QtGui import QImageReader, QKeyEvent, QPixmap, QShowEvent, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -46,11 +49,9 @@ from .settings import (
     Settings,
     format_bytes,
 )
-from .store import ClipItem, ClipboardStore
+from .store import PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, ClipItem, ClipboardStore, write_atomic
 from .watcher import is_image_url
 
-POPUP_WIDTH = 520
-POPUP_HEIGHT = 560
 TEXT_ROW_HEIGHT = 36
 IMAGE_PREVIEW_HEIGHT = 128
 INITIAL_LOAD_LIMIT = 150
@@ -80,6 +81,10 @@ class SmoothListWidget(QListWidget):
         self._anim.setEndValue(target)
         self._anim.start()
         event.accept()
+
+    def jump_to_top(self) -> None:
+        self._anim.stop()
+        self.verticalScrollBar().setValue(0)
 
 
 class ElidedLabel(QLabel):
@@ -192,6 +197,16 @@ class ClipboardPopup(QWidget):
         self._store = store
         self._settings = settings or Settings.load()
         self._items: dict[int, ClipItem] = {}
+        self._row_widgets: dict[int, ClipRow] = {}
+        self._selected_id: int | None = None
+        # The row list is kept between opens and only rebuilt when it is stale.
+        self._dirty = True
+        self._built_query: str | None = None
+        self._built_width = 0
+        self._prewarm_timer = QTimer(self)
+        self._prewarm_timer.setSingleShot(True)
+        self._prewarm_timer.setInterval(400)
+        self._prewarm_timer.timeout.connect(self._prewarm_now)
         self._close_on_deactivate = False
         self._pixmap_cache: dict[str, QPixmap] = {}
         self._effects_applied = False
@@ -555,6 +570,8 @@ class ClipboardPopup(QWidget):
 
     def _show_history(self) -> None:
         self.pages.setCurrentIndex(0)
+        if self._is_stale():
+            self.reload()
         self.search.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def _on_opacity_changed(self, value: int) -> None:
@@ -605,13 +622,18 @@ class ClipboardPopup(QWidget):
         self._resize_timer.start()
 
     def _on_resize_settled(self) -> None:
+        if self._row_width() == self._built_width:
+            return
         self._pixmap_cache.clear()
-        if self.pages.currentIndex() == 0:
+        if self.isVisible() and self.pages.currentIndex() == 0:
             self.reload()
+        else:
+            self.mark_dirty()
 
     def _persist_settings(self) -> None:
         self._settings.save()
-        self._store.prune()
+        if self._store.prune():
+            self.mark_dirty()
         if self.pages.currentIndex() == 1:
             self._refresh_storage()
 
@@ -628,11 +650,14 @@ class ClipboardPopup(QWidget):
             self._effects_applied = True
 
     def show_popup(self) -> None:
+        self._prewarm_timer.stop()
         self.search.blockSignals(True)
         self.search.clear()
         self.search.blockSignals(False)
         self.pages.setCurrentIndex(0)
-        self.reload(limit=INITIAL_LOAD_LIMIT)
+        if self._is_stale():
+            self.reload()
+        self._jump_to_first()
         self._close_on_deactivate = False
         self.setWindowOpacity(0.0)
         self.show()
@@ -645,6 +670,9 @@ class ClipboardPopup(QWidget):
             self._persist_settings()
         self.setWindowOpacity(0.0)
         self.hide()
+        if self._is_stale():
+            # Rebuild the default view now, while nobody is waiting on it.
+            self._prewarm_timer.start()
 
     def toggle_popup(self) -> None:
         if self.isVisible() and self.windowOpacity() > 0.05:
@@ -655,51 +683,138 @@ class ClipboardPopup(QWidget):
     def _on_search_changed(self, _text: str = "") -> None:
         self.reload()
 
-    def reload(self, *, limit: int | None = None) -> None:
-        query = self.search.text()
-        effective_limit = None if query.strip() else limit
+    def mark_dirty(self) -> None:
+        """Flag the rows as stale; while hidden they are rebuilt ahead of the next open."""
+        self._dirty = True
+        if not self.isVisible():
+            self._prewarm_timer.start()
+
+    def _prewarm_now(self) -> None:
+        if self.isVisible() or not self._is_stale():
+            return
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self.reload()
+
+    def _is_stale(self) -> bool:
+        return self._dirty or self._built_query != "" or self._built_width != self._row_width()
+
+    def item_updated(self, item: ClipItem) -> None:
+        """A clip was added or re-used: move it to the top without a full rebuild."""
+        if self._dirty or self._built_query != "" or self.search.text().strip():
+            if self.isVisible() and self.pages.currentIndex() == 0:
+                self.reload()
+            else:
+                self.mark_dirty()
+            return
+        if item.kind != "image" and is_image_url(item.text_content or ""):
+            return
+        old = self._find_row(item.id)
+        if old >= 0:
+            self._take_row(old)
+        self._insert_row(0, item)
+        while self.list.count() > INITIAL_LOAD_LIMIT:
+            self._take_row(self.list.count() - 1)
+        self._sync_empty_state()
+        if self.isVisible():
+            if self.list.currentRow() < 0:
+                self.list.setCurrentRow(0)
+        else:
+            self._jump_to_first()
+
+    def item_removed(self, item_id: int) -> None:
+        index = self._find_row(item_id)
+        if index < 0:
+            return
+        self._take_row(index)
+        if self.list.count():
+            self.list.setCurrentRow(min(index, self.list.count() - 1))
+        self._sync_empty_state()
+
+    def reload(self) -> None:
+        query = self.search.text().strip()
+        # The default view shows the most recent items; searches cover everything kept.
+        limit = None if query else INITIAL_LOAD_LIMIT
         items = [
             item
-            for item in self._store.list_items(query, limit=effective_limit)
+            for item in self._store.list_items(query, limit=limit)
             if item.kind == "image" or not is_image_url(item.text_content or "")
         ]
         current_id = self._current_id()
+        self._row_widgets = {}
+        self._selected_id = None
+        self._items = {}
+        self.list.setUpdatesEnabled(False)
         self.list.clear()
         self.list.setSpacing(self._settings.item_spacing)
-        self._items = {item.id: item for item in items}
-
-        if not items:
-            self.list.hide()
-            self.empty.setText(
-                "No clipboard items match that search." if query else "Copy something and it will show up here."
-            )
-            self.empty.show()
-            return
-
-        self.empty.hide()
-        self.list.show()
         for item in items:
-            row = QListWidgetItem()
-            row.setData(Qt.ItemDataRole.UserRole, item.id)
-            preview = self._preview_pixmap(item) if item.kind == "image" else None
-            widget = ClipRow(item, preview)
-            widget.useClicked.connect(self._restore_current)
-            widget.deleteClicked.connect(self._delete_current)
-            row.setSizeHint(widget.sizeHint() if widget.sizeHint().height() > 20 else QSize(POPUP_WIDTH, widget.minimumHeight() or TEXT_ROW_HEIGHT))
-            if item.kind == "image":
-                row.setSizeHint(QSize(self.width() - 24, widget.minimumHeight()))
-            else:
-                row.setSizeHint(QSize(self.width() - 24, TEXT_ROW_HEIGHT))
-            self.list.addItem(row)
-            self.list.setItemWidget(row, widget)
+            self._insert_row(self.list.count(), item)
+        self.list.setUpdatesEnabled(True)
+        self._dirty = False
+        self._built_query = query
+        self._built_width = self._row_width()
+        self._sync_empty_state()
+        if not items:
+            return
 
         match_row = 0
         if current_id is not None:
-            for i in range(self.list.count()):
-                if self.list.item(i).data(Qt.ItemDataRole.UserRole) == current_id:
-                    match_row = i
-                    break
+            match_row = max(0, self._find_row(current_id))
         self.list.setCurrentRow(match_row)
+
+    def _sync_empty_state(self) -> None:
+        if self.list.count():
+            self.empty.hide()
+            self.list.show()
+            return
+        self.list.hide()
+        self.empty.setText(
+            "No clipboard items match that search."
+            if self.search.text()
+            else "Copy something and it will show up here."
+        )
+        self.empty.show()
+
+    def _row_width(self) -> int:
+        return self.width() - 24
+
+    def _insert_row(self, index: int, item: ClipItem) -> None:
+        row = QListWidgetItem()
+        row.setData(Qt.ItemDataRole.UserRole, item.id)
+        preview = self._preview_pixmap(item) if item.kind == "image" else None
+        widget = ClipRow(item, preview)
+        widget.useClicked.connect(self._restore_current)
+        widget.deleteClicked.connect(self._delete_current)
+        height = widget.minimumHeight() if item.kind == "image" else TEXT_ROW_HEIGHT
+        row.setSizeHint(QSize(self._row_width(), height))
+        self.list.insertItem(index, row)
+        self.list.setItemWidget(row, widget)
+        self._items[item.id] = item
+        self._row_widgets[item.id] = widget
+
+    def _take_row(self, index: int) -> None:
+        row = self.list.item(index)
+        if row is None:
+            return
+        item_id = row.data(Qt.ItemDataRole.UserRole)
+        self._row_widgets.pop(item_id, None)
+        self._items.pop(item_id, None)
+        if self._selected_id == item_id:
+            self._selected_id = None
+        self.list.removeItemWidget(row)
+        self.list.takeItem(index)
+
+    def _find_row(self, item_id: int) -> int:
+        for i in range(self.list.count()):
+            if self.list.item(i).data(Qt.ItemDataRole.UserRole) == item_id:
+                return i
+        return -1
+
+    def _jump_to_first(self) -> None:
+        if self.list.count():
+            self.list.setCurrentRow(0)
+        self.list.jump_to_top()
 
     def changeEvent(self, event: QEvent) -> None:  # noqa: N802
         if (
@@ -760,6 +875,7 @@ class ClipboardPopup(QWidget):
 
     def _reveal_window(self) -> None:
         enable_plasma_backdrop(self)
+        self.list.jump_to_top()
         self.raise_()
         self.activateWindow()
         self.search.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
@@ -776,17 +892,24 @@ class ClipboardPopup(QWidget):
         self._close_on_deactivate = True
 
     def _preview_pixmap(self, item: ClipItem) -> QPixmap:
-        width = max(200, self.list.viewport().width() - 16 or self.width() - 48)
+        # Derived from the window width (not the viewport) so rows built while
+        # hidden, before layout has run, match what is shown.
+        width = max(200, self.width() - 48)
+        if len(self._pixmap_cache) > 400:
+            self._pixmap_cache.clear()
         cache_key = f"{item.content_hash}:{width}"
         cached = self._pixmap_cache.get(cache_key)
         if cached is not None:
             return cached
         pix = QPixmap()
+        preview = item.preview_path
         blob = item.blob_path
         thumb = item.thumb_path
-        if blob is not None and blob.exists():
-            pix.load(str(blob))
-        elif thumb is not None and thumb.exists():
+        if preview is not None and preview.exists():
+            pix.load(str(preview))
+        if pix.isNull() and blob is not None and blob.exists():
+            pix = _load_and_cache_preview(blob, preview)
+        if pix.isNull() and thumb is not None and thumb.exists():
             pix.load(str(thumb))
         if not pix.isNull():
             pix = pix.scaled(
@@ -814,10 +937,18 @@ class ClipboardPopup(QWidget):
     def _on_current_changed(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
     ) -> None:
-        for i in range(self.list.count()):
-            widget = self.list.itemWidget(self.list.item(i))
-            if isinstance(widget, ClipRow):
-                widget.set_selected(self.list.item(i) is current)
+        # Only restyle the rows that changed; repolishing every row is slow.
+        new_id = current.data(Qt.ItemDataRole.UserRole) if current is not None else None
+        if new_id == self._selected_id:
+            return
+        for item_id, selected in ((self._selected_id, False), (new_id, True)):
+            widget = self._row_widgets.get(item_id) if item_id is not None else None
+            if widget is not None:
+                try:
+                    widget.set_selected(selected)
+                except RuntimeError:
+                    pass
+        self._selected_id = new_id
 
     def _activate_item(self, _item: QListWidgetItem | None = None) -> None:
         self._restore_current()
@@ -832,10 +963,27 @@ class ClipboardPopup(QWidget):
         clip = self._current_clip()
         if clip is None:
             return
-        row = self.list.currentRow()
         self.deleteRequested.emit(clip.id)
-        if 0 <= row < self.list.count():
-            self.list.setCurrentRow(min(row, self.list.count() - 1))
+
+
+def _load_and_cache_preview(blob, preview_path) -> QPixmap:
+    """Decode a full blob at preview size and save it so later loads are cheap."""
+    reader = QImageReader(str(blob))
+    size = reader.size()
+    if size.isValid() and (size.width() > PREVIEW_MAX_WIDTH or size.height() > PREVIEW_MAX_HEIGHT):
+        reader.setScaledSize(
+            size.scaled(PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT, Qt.AspectRatioMode.KeepAspectRatio)
+        )
+    image = reader.read()
+    if image.isNull():
+        return QPixmap()
+    if preview_path is not None:
+        data = QByteArray()
+        buffer = QBuffer(data)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        if image.save(buffer, "PNG"):
+            write_atomic(preview_path, bytes(data))
+    return QPixmap.fromImage(image)
 
 
 def _row_title(item: ClipItem) -> str:

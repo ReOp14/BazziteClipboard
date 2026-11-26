@@ -4,15 +4,14 @@ import io
 import logging
 import shutil
 import subprocess
+import threading
 import time
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
-from PIL import Image
-
 from . import MAX_IMAGE_BYTES, MAX_TEXT_BYTES
-from .restore import should_ignore
-from .store import ClipPayload, hash_bytes
+from .restore import is_ignored, should_ignore
+from .store import ClipPayload, hash_bytes, make_preview_png
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +45,7 @@ IMAGE_URL_HINTS = (
 
 class ClipboardWatcher(QObject):
     captured = Signal(object)
+    _captureFinished = Signal(object)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -57,6 +57,9 @@ class ClipboardWatcher(QObject):
         self._last_hash = ""
         self._last_at = 0.0
         self._stopping = False
+        self._capturing = False
+        self._pending = False
+        self._captureFinished.connect(self._on_capture_finished)
         self._proc.readyReadStandardOutput.connect(self._on_watch_output)
         self._proc.finished.connect(self._on_finished)
 
@@ -96,7 +99,29 @@ class ClipboardWatcher(QObject):
         QTimer.singleShot(2000, self.start)
 
     def _ingest(self) -> None:
-        payload = capture_clipboard()
+        # wl-paste and image decoding block, so run them off the GUI thread to
+        # keep the popup responsive while large copies are read.
+        if self._capturing:
+            self._pending = True
+            return
+        self._capturing = True
+        threading.Thread(target=self._capture_worker, name="clipboard-capture", daemon=True).start()
+
+    def _capture_worker(self) -> None:
+        try:
+            payload = capture_clipboard()
+        except Exception:
+            log.exception("Clipboard capture failed")
+            payload = None
+        self._captureFinished.emit(payload)
+
+    def _on_capture_finished(self, payload: ClipPayload | None) -> None:
+        self._capturing = False
+        if self._stopping:
+            return
+        if self._pending:
+            self._pending = False
+            self._debounce.start()
         if payload is None:
             return
         if should_ignore(payload.content_hash):
@@ -191,20 +216,29 @@ def _capture_image(mime: str) -> ClipPayload | None:
     if len(data) > MAX_IMAGE_BYTES:
         log.info("Skipping oversized image clipboard (%s bytes)", len(data))
         return None
+    from PIL import Image
+
     try:
         with Image.open(io.BytesIO(data)) as img:
             width, height = img.size
     except Exception:
         log.warning("Clipboard advertised %s but it was not a readable image", mime)
         return None
+    content_hash = hash_bytes(data)
+    if is_ignored(content_hash):
+        # Our own restore echoing back; skip building a preview for it.
+        preview = None
+    else:
+        preview = make_preview_png(data)
     return ClipPayload(
         kind="image",
         mime=mime,
-        content_hash=hash_bytes(data),
+        content_hash=content_hash,
         byte_size=len(data),
         image_bytes=data,
         width=width,
         height=height,
+        preview_png=preview,
     )
 
 

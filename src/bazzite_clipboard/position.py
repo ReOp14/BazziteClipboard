@@ -77,21 +77,24 @@ def bundled_script_dir() -> Path:
     return Path(__file__).resolve().parent / "kwin" / SCRIPT_ID
 
 
-def install_position_hook() -> None:
-    """Install a persistent KWin script so the popup is placed at map-time."""
+def install_position_hook() -> bool:
+    """Install a persistent KWin script so the popup is placed at map-time.
+
+    Returns True if KWin had to be reconfigured (first install or script update).
+    """
     src = bundled_script_dir()
     dest = Path.home() / ".local" / "share" / "kwin" / "scripts" / SCRIPT_ID
+    files = ("metadata.json", "contents/code/main.js")
     try:
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / "contents" / "code").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src / "metadata.json", dest / "metadata.json")
-        shutil.copy2(
-            src / "contents" / "code" / "main.js",
-            dest / "contents" / "code" / "main.js",
-        )
+        if all(_same_file(src / name, dest / name) for name in files) and _script_enabled():
+            # Already installed and enabled; skip the costly KWin reconfigure.
+            return False
+        for name in files:
+            (dest / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src / name, dest / name)
     except OSError:
         log.exception("Could not install KWin position script")
-        return
+        return False
 
     kwrite = shutil.which("kwriteconfig6")
     if kwrite:
@@ -117,6 +120,23 @@ def install_position_hook() -> None:
     scripting = QDBusInterface("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", bus)
     if scripting.isValid():
         scripting.call("start")
+    return True
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
+def _script_enabled() -> bool:
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "kwinrc"
+    try:
+        text = config.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return f"{SCRIPT_ID}Enabled=true" in text
 
 
 def place_popup_at_cursor() -> None:
@@ -125,10 +145,17 @@ def place_popup_at_cursor() -> None:
         log.warning("Could not ask KWin to move the popup under the cursor")
 
 
+_script_path: Path | None = None
+
+
 def _write_script() -> Path:
+    global _script_path
+    if _script_path is not None and _script_path.exists():
+        return _script_path
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir()))
     path = runtime / "bazzite-clipboard-place.js"
     path.write_text(KWIN_SCRIPT, encoding="utf-8")
+    _script_path = path
     return path
 
 

@@ -40,6 +40,10 @@ write_launcher() {
     mkdir -p "${BIN_DIR}"
     cat > "${BIN_PATH}" <<EOF
 #!/usr/bin/env bash
+# Fast path: poke the running daemon over D-Bus without starting Python.
+if [[ "\${1:-}" == "--toggle" ]] && command -v busctl >/dev/null 2>&1; then
+    busctl --user call org.bazzite.Clipboard /org/bazzite/Clipboard org.bazzite.Clipboard Toggle >/dev/null 2>&1 && exit 0
+fi
 export PYTHONPATH="${REPO_DIR}/src\${PYTHONPATH:+:\$PYTHONPATH}"
 exec ${PYTHON} -m bazzite_clipboard "\$@"
 EOF

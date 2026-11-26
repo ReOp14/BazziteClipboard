@@ -3,17 +3,29 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import os
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-
-from PIL import Image
 
 from .paths import blobs_dir, data_dir, db_path, thumbs_dir
 from .settings import Settings
 
 log = logging.getLogger(__name__)
+
+# Bounding box for the pre-scaled row previews the popup loads instead of
+# decoding full-size blobs. Height matches the popup's image row height.
+PREVIEW_MAX_WIDTH = 1600
+PREVIEW_MAX_HEIGHT = 128
+
+# Columns the popup needs; text_content is truncated because rows only show
+# a preview and restore re-fetches the full item.
+_LIST_COLUMNS = (
+    "id, created_at, last_used_at, kind, mime, substr(text_content, 1, 2048) AS text_content, "
+    "text_preview, content_hash, blob_name, byte_size, width, height"
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -62,6 +74,12 @@ class ClipItem:
             return None
         return thumbs_dir() / f"{self.content_hash}.png"
 
+    @property
+    def preview_path(self) -> Path | None:
+        if self.kind != "image" or not self.content_hash:
+            return None
+        return preview_path_for(self.content_hash)
+
 
 @dataclass(slots=True)
 class ClipPayload:
@@ -73,6 +91,7 @@ class ClipPayload:
     image_bytes: bytes | None = None
     width: int | None = None
     height: int | None = None
+    preview_png: bytes | None = None
 
 
 def hash_bytes(data: bytes) -> str:
@@ -121,7 +140,11 @@ class ClipboardStore:
             blob = blobs_dir() / blob_name
             if not blob.exists():
                 blob.write_bytes(payload.image_bytes)
-            _write_thumb(payload.content_hash, payload.image_bytes)
+            preview_file = preview_path_for(payload.content_hash)
+            if not preview_file.exists():
+                png = payload.preview_png or make_preview_png(payload.image_bytes)
+                if png:
+                    write_atomic(preview_file, png)
             preview = _image_label(payload.width, payload.height)
         else:
             return None
@@ -174,14 +197,14 @@ class ClipboardStore:
     def list_items(self, query: str = "", limit: int | None = None) -> list[ClipItem]:
         if limit is None:
             limit = self._settings.max_entries if self._settings.max_entries > 0 else 1000
-        sql = "SELECT * FROM items"
+        sql = f"SELECT {_LIST_COLUMNS} FROM items"
         params: list[object] = []
         needle = query.strip()
         if needle:
             sql += " WHERE IFNULL(text_preview, '') LIKE ? OR IFNULL(text_content, '') LIKE ? OR kind LIKE ?"
             like = f"%{needle}%"
             params.extend([like, like, like])
-        sql += " ORDER BY last_used_at DESC LIMIT ?"
+        sql += " ORDER BY last_used_at DESC, id DESC LIMIT ?"
         params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_item(row) for row in rows]
@@ -201,7 +224,18 @@ class ClipboardStore:
                     continue
         return total
 
-    def prune(self) -> None:
+    def images_missing_preview(self) -> list[tuple[str, Path]]:
+        rows = self._conn.execute(
+            "SELECT content_hash, blob_name FROM items WHERE kind = 'image' AND blob_name IS NOT NULL"
+        ).fetchall()
+        missing = []
+        for row in rows:
+            content_hash = str(row["content_hash"])
+            if not preview_path_for(content_hash).exists():
+                missing.append((content_hash, blobs_dir() / row["blob_name"]))
+        return missing
+
+    def prune(self) -> int:
         removed = 0
         cutoff = int(time.time()) - self._settings.retention_days * 24 * 60 * 60
         stale = self._conn.execute(
@@ -225,7 +259,7 @@ class ClipboardStore:
                 """
                 SELECT * FROM items
                 WHERE id NOT IN (
-                    SELECT id FROM items ORDER BY last_used_at DESC LIMIT ?
+                    SELECT id FROM items ORDER BY last_used_at DESC, id DESC LIMIT ?
                 )
                 """,
                 (max_entries,),
@@ -248,6 +282,7 @@ class ClipboardStore:
                 self._settings.retention_days,
                 self._settings.max_entries or "unlimited",
             )
+        return removed
 
     def _fetch_by_hash(self, content_hash: str) -> ClipItem | None:
         row = self._conn.execute(
@@ -263,7 +298,7 @@ class ClipboardStore:
         ).fetchone()
         if still_used:
             return
-        for path in (item.blob_path, item.thumb_path):
+        for path in (item.blob_path, item.thumb_path, item.preview_path):
             if path is not None and path.exists():
                 try:
                     path.unlink()
@@ -305,14 +340,44 @@ def _image_label(width: int | None, height: int | None) -> str:
     return "Image"
 
 
-def _write_thumb(content_hash: str, image_bytes: bytes, size: int = 192) -> None:
-    dest = thumbs_dir() / f"{content_hash}.png"
-    if dest.exists():
-        return
+def preview_path_for(content_hash: str) -> Path:
+    return thumbs_dir() / f"{content_hash}-preview.png"
+
+
+def make_preview_png(image_bytes: bytes) -> bytes | None:
+    """Downscale an image to the popup's row preview size. Safe to call off the GUI thread."""
+    from PIL import Image
+
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
+            img.draft("RGB", (PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT))
             img = img.convert("RGBA")
-            img.thumbnail((size, size), Image.Resampling.LANCZOS)
-            img.save(dest, format="PNG")
+            img.thumbnail((PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            img.save(out, format="PNG", compress_level=1)
+            return out.getvalue()
     except Exception:
-        log.exception("Failed to write thumbnail for %s", content_hash)
+        log.exception("Failed to build image preview")
+        return None
+
+
+def write_preview_from_blob(content_hash: str, blob: Path) -> None:
+    dest = preview_path_for(content_hash)
+    if dest.exists() or not blob.exists():
+        return
+    try:
+        png = make_preview_png(blob.read_bytes())
+    except OSError:
+        return
+    if png:
+        write_atomic(dest, png)
+
+
+def write_atomic(dest: Path, data: bytes) -> None:
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except OSError:
+        log.warning("Could not write %s", dest)
+        tmp.unlink(missing_ok=True)
